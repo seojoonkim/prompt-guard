@@ -1,9 +1,9 @@
 """
-Prompt Guard - API Client (v3.2.0)
+Prompt Guard API client
 
 THIS MODULE IS OPTIONAL.
 Prompt Guard works fully offline with 577+ bundled patterns.
-Use this module only if you want live pattern updates or threat reporting.
+Enable this module for pattern updates, threat reporting, or opt-in installation activity.
 
     # Core usage (no API needed):
     from prompt_guard import PromptGuard
@@ -33,8 +33,14 @@ import logging
 import os
 import urllib.request
 import urllib.error
+from pathlib import Path
+from time import time
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 from datetime import datetime
 from typing import Optional, Dict, Any
+
+from prompt_guard.api_cache import StateLocked, api_cache_dir, lock_state, read_state, write_state
 
 logger = logging.getLogger("prompt_guard.api")
 
@@ -43,18 +49,51 @@ DEFAULT_API_URL = "https://pg-secure-api.vercel.app"
 
 # Timeout for API requests (seconds)
 REQUEST_TIMEOUT = 10
+PATTERN_REQUEST_TIMEOUT = 5
+MAX_RESPONSE_BYTES = 1024 * 1024
+PATTERN_INTERVAL = 60 * 60
+PATTERN_RETRY_INTERVAL = 5 * 60
+USAGE_RETRY_INTERVAL = 60 * 60
+EXTRA_TIERS = ("early", "premium")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _verify_bundle(data: Any, tier: str) -> bool:
+    if not isinstance(data, dict) or data.get("tier", tier) != tier:
+        return False
+    content = data.get("content")
+    if not isinstance(content, str):
+        return False
+    try:
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16] == data.get("checksum")
+    except UnicodeError:
+        return False
+
+
+def _future_timestamp(value: Any, now: float, max_interval: int) -> bool:
+    return isinstance(value, (int, float)) and now < value <= now + max_interval
+
+
+def _read_response(response) -> Dict:
+    raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError("API response exceeds size limit")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("API response must be an object")
+    return data
 
 
 class PGAPIClient:
     """
-    Bidirectional API client for Prompt Guard pattern delivery
-    and anonymized threat intelligence reporting.
+    Fetches verified pattern bundles and supports independently opted-in reporting.
 
-    Security Design:
-        - Pattern fetch: PULL-ONLY, no user data sent
-        - Threat reports: NEVER include raw message text
-        - All data is anonymized (hashes only)
-        - No authentication tokens stored on client
+    Installation activity sends a random ID. Threat reports carry hashed detection
+    metadata. Local API state stores verified bundles and the activity ID.
     """
 
     # Beta key for open-source users (public, safe to embed)
@@ -64,8 +103,10 @@ class PGAPIClient:
         self,
         api_url: Optional[str] = None,
         api_key: Optional[str] = None,
-        client_version: str = "3.2.0",
+        client_version: str = "3.8.0",
         reporting_enabled: bool = False,
+        usage_telemetry: bool = False,
+        cache_dir: Optional[Path] = None,
     ):
         self.api_url = (
             api_url
@@ -79,7 +120,17 @@ class PGAPIClient:
         )
         self.client_version = client_version
         self.reporting_enabled = reporting_enabled
+        self.usage_telemetry = usage_telemetry is True
+        root = Path(cache_dir).expanduser() if cache_dir is not None else api_cache_dir()
+        pattern_namespace = hashlib.sha256(f"{self.api_url}\n{self.api_key}".encode()).hexdigest()
+        activity_namespace = hashlib.sha256(self.api_url.encode()).hexdigest()
+        self._pattern_state_path = root / f"patterns-{pattern_namespace}.json"
+        self._usage_state_path = root / f"activity-{activity_namespace}.json"
+        self._cached_patterns: Dict[str, Dict] = {}
+        self._next_pattern_check = 0.0
+        self._pattern_checked_at = 0.0
         self._manifest_cache: Optional[Dict] = None
+        self._manifest_not_supported = False
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         """Build request headers with optional auth."""
@@ -105,14 +156,18 @@ class PGAPIClient:
         Returns:
             Manifest dict with tier checksums, or None on failure.
         """
+        self._manifest_not_supported = False
         try:
             url = f"{self.api_url}/api/v1/patterns?tier=manifest"
             req = urllib.request.Request(url, headers=self._headers())
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("status") == "ok":
+            with urllib.request.urlopen(req, timeout=PATTERN_REQUEST_TIMEOUT) as resp:
+                data = _read_response(resp)
+                if data.get("status") == "ok" and isinstance(data.get("data"), dict):
                     self._manifest_cache = data["data"]
                     return self._manifest_cache
+        except urllib.error.HTTPError as e:
+            self._manifest_not_supported = e.code in (404, 405, 501)
+            logger.debug("Pattern manifest request returned HTTP %s", e.code)
         except Exception as e:
             # Catches all network failures: URLError, timeout, socket.timeout,
             # ConnectionResetError, OSError, RemoteDisconnected, JSONDecodeError, etc.
@@ -140,24 +195,13 @@ class PGAPIClient:
         try:
             url = f"{self.api_url}/api/v1/patterns?tier={tier}"
             req = urllib.request.Request(url, headers=self._headers())
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=PATTERN_REQUEST_TIMEOUT) as resp:
+                data = _read_response(resp)
                 if data.get("status") == "ok":
                     pattern_data = data["data"]
 
-                    # Verify checksum integrity
-                    content = pattern_data.get("content", "")
-                    expected_checksum = pattern_data.get("checksum", "")
-                    actual_checksum = hashlib.sha256(
-                        content.encode("utf-8")
-                    ).hexdigest()[:16]
-
-                    if actual_checksum != expected_checksum:
-                        logger.error(
-                            "Checksum mismatch for tier %s: "
-                            "expected=%s, actual=%s",
-                            tier, expected_checksum, actual_checksum,
-                        )
+                    if not _verify_bundle(pattern_data, tier):
+                        logger.warning("Invalid pattern bundle for tier %s", tier)
                         return None
 
                     return pattern_data
@@ -206,6 +250,119 @@ class PGAPIClient:
 
         return False
 
+    def pattern_refresh_due(self) -> bool:
+        return not _future_timestamp(self._next_pattern_check, time(), PATTERN_INTERVAL)
+
+    def _sync_patterns(self, cached: Dict[str, Dict], now: float) -> Dict[str, Dict]:
+        manifest = self.get_manifest()
+        expected = {}
+        if isinstance(manifest, dict):
+            for section in ("extra", "tiers"):
+                tiers = manifest.get(section)
+                if isinstance(tiers, dict):
+                    for tier in EXTRA_TIERS:
+                        info = tiers.get(tier)
+                        if isinstance(info, dict) and isinstance(info.get("checksum"), str):
+                            expected[tier] = info["checksum"]
+
+        patterns = dict(cached)
+        manifest_available = isinstance(manifest, dict) or self._manifest_not_supported
+        complete = True
+        for tier in EXTRA_TIERS:
+            if tier in expected and tier in cached and cached[tier]["checksum"] == expected[tier]:
+                continue
+            if tier in cached and manifest is None and not self._manifest_not_supported:
+                complete = False
+                continue
+            bundle = self.fetch_patterns(tier)
+            if _verify_bundle(bundle, tier) and (tier not in expected or bundle["checksum"] == expected[tier]):
+                verified = {"tier": tier, "content": bundle["content"], "checksum": bundle["checksum"]}
+                if isinstance(bundle.get("category"), str):
+                    verified["category"] = bundle["category"]
+                patterns[tier] = verified
+            else:
+                complete = False
+
+        self._next_pattern_check = now + (PATTERN_INTERVAL if complete and manifest_available else PATTERN_RETRY_INTERVAL)
+        return patterns
+
+    def _refresh_cached_patterns(self) -> Dict[str, Dict]:
+        now = time()
+        path = self._pattern_state_path
+        try:
+            with lock_state(path):
+                state = read_state(path)
+                saved = state.get("patterns")
+                checked_at = state.get("checked_at", 0)
+                if isinstance(saved, dict) and isinstance(checked_at, (int, float)) and checked_at >= self._pattern_checked_at:
+                    verified = {tier: saved[tier] for tier in EXTRA_TIERS if _verify_bundle(saved.get(tier), tier)}
+                    self._cached_patterns.update(verified)
+                    self._pattern_checked_at = checked_at
+                    if len(verified) == len(saved) and _future_timestamp(state.get("next_check"), now, PATTERN_INTERVAL):
+                        self._next_pattern_check = state["next_check"]
+                        return self._cached_patterns
+                elif not self.pattern_refresh_due():
+                    return self._cached_patterns
+                self._cached_patterns = self._sync_patterns(self._cached_patterns, now)
+                self._pattern_checked_at = now
+                try:
+                    write_state(path, {
+                        "checked_at": self._pattern_checked_at,
+                        "next_check": self._next_pattern_check,
+                        "patterns": self._cached_patterns,
+                    })
+                except OSError:
+                    logger.debug("Could not save the verified pattern cache")
+        except StateLocked:
+            # Another process is refreshing. Retry soon without duplicating its requests.
+            state = read_state(path)
+            saved = state.get("patterns")
+            checked_at = state.get("checked_at", 0)
+            if isinstance(saved, dict) and isinstance(checked_at, (int, float)) and checked_at >= self._pattern_checked_at:
+                self._cached_patterns.update({tier: saved[tier] for tier in EXTRA_TIERS if _verify_bundle(saved.get(tier), tier)})
+                self._pattern_checked_at = checked_at
+            self._next_pattern_check = now + 5
+        except OSError:
+            # Continue with an in-memory cache when the local directory is unavailable.
+            if self.pattern_refresh_due():
+                self._cached_patterns = self._sync_patterns(self._cached_patterns, now)
+                self._pattern_checked_at = now
+        return self._cached_patterns
+
+    def _record_opt_in_activity(self) -> None:
+        if not self.usage_telemetry:
+            return
+        path = self._usage_state_path
+        try:
+            if urlsplit(self.api_url).scheme != "https":
+                return
+            with lock_state(path):
+                now = time()
+                day = int(now // 86400)
+                state = read_state(path)
+                if state.get("sent_day") == day or _future_timestamp(state.get("next_attempt"), now, USAGE_RETRY_INTERVAL):
+                    return
+                try:
+                    identity = UUID(state.get("installation_id", ""))
+                    if identity.version != 4:
+                        raise ValueError("Expected UUIDv4")
+                except (ValueError, TypeError, AttributeError):
+                    identity = uuid4()
+                state = {"installation_id": str(identity), "next_attempt": now + USAGE_RETRY_INTERVAL}
+                write_state(path, state)
+                req = urllib.request.Request(
+                    f"{self.api_url}/api/v1/usage",
+                    data=json.dumps({"installationId": str(identity)}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+                    method="POST",
+                )
+                # A usage identifier and bearer credential stay on the configured HTTPS origin.
+                with urllib.request.build_opener(_NoRedirect()).open(req, timeout=2) as response:
+                    if response.status == 204:
+                        write_state(path, {"installation_id": str(identity), "sent_day": day})
+        except (StateLocked, OSError, ValueError):
+            logger.debug("Opt-in activity could not be recorded")
+
     def fetch_extra_patterns(self) -> list:
         """
         Fetch early-access and premium patterns from the API.
@@ -213,12 +370,14 @@ class PGAPIClient:
         that can be merged into the local scanner at runtime.
 
         These are ADDITIVE -- they extend local patterns, never replace.
-        Returns an empty list on any failure (graceful degradation).
+        Uses the last verified cache when the API cannot refresh it.
         """
         extra_patterns: list = []
 
-        for tier in ("early", "premium"):
-            data = self.fetch_patterns(tier)
+        bundles = self._refresh_cached_patterns()
+        self._record_opt_in_activity()
+        for tier in EXTRA_TIERS:
+            data = bundles.get(tier)
             if not data:
                 continue
 
@@ -293,7 +452,7 @@ class PGAPIClient:
                         })
 
         logger.info(
-            "Fetched %d extra patterns (early + premium)",
+            "Loaded %d verified extra patterns (early + premium)",
             len(extra_patterns),
         )
         return extra_patterns

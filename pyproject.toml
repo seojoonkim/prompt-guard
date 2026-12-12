@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-guard"
-version = "3.7.1"
+version = "3.8.0"
 description = "Prompt injection defense for any LLM agent — multi-language, context-aware, severity-scored detection with enterprise DLP."
 readme = "README.md"
 license = {text = "MIT"}
@@ -81,8 +81,17 @@ Changelog = "https://github.com/seojoonkim/prompt-guard/blob/main/CHANGELOG.md"
 # CLI entry point: `prompt-guard "message to scan"`
 prompt-guard = "prompt_guard.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["prompt_guard*", "scripts*", "tests*"]
+[tool.setuptools]
+packages = [
+    "prompt_guard", "prompt_guard.detectors", "prompt_guard.detectors.providers",
+    "prompt_guard.bundled_patterns", "scripts", "tests",
+]
+
+[tool.setuptools.package-dir]
+"prompt_guard.bundled_patterns" = "patterns"
+
+[tool.setuptools.package-data]
+"prompt_guard.bundled_patterns" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -2,6 +2,13 @@
 
 All notable changes to Prompt Guard will be documented in this file.
 
+## [3.8.0] - 2026-12-12
+
+- Cache checksum-verified API pattern bundles and refresh changed bundles while the scanner is in use.
+- Continue scanning with the previously verified extras during API outages.
+- Include the core YAML tiers in standard wheel installs.
+- Add optional per-installation activity reporting with separate consent and a daily limit.
+
 ## [3.7.1] - 2026-04-21
 
 ### External Content Detection

@@ -13,12 +13,13 @@ import re
 import hashlib
 import logging
 from datetime import datetime
+from threading import Lock, Thread
 from typing import Optional, Dict, List, Any
 
 from prompt_guard.models import Severity, Action, DetectionResult, SanitizeResult
 from prompt_guard.cache import get_cache, MessageCache
 
-__version__ = "3.7.1"
+__version__ = "3.8.0"
 from prompt_guard.pattern_loader import TieredPatternLoader, LoadTier, get_loader
 from prompt_guard.patterns import (
     CRITICAL_PATTERNS,
@@ -142,8 +143,15 @@ class PromptGuard:
             api_config.get("reporting", False)
             or _os.environ.get("PG_API_REPORTING", "").lower() in ("true", "1", "yes")
         )
+        activity_setting = _os.environ.get("PG_API_USAGE_TELEMETRY")
+        usage_telemetry = (
+            activity_setting.lower() in ("true", "1", "yes")
+            if activity_setting is not None else api_config.get("usage_telemetry") is True
+        )
         self._api_client = None  # lazy: only created when _api_enabled is True
         self._api_extra_patterns: List[Dict] = []  # early + premium patterns from API
+        self._api_pattern_generation = 0
+        self._api_refresh_lock = Lock()
         if self._api_enabled:
             try:
                 from prompt_guard.api_client import PGAPIClient
@@ -152,6 +160,7 @@ class PromptGuard:
                     api_key=api_config.get("key") or _os.environ.get("PG_API_KEY"),
                     client_version=__version__,
                     reporting_enabled=self._api_reporting,
+                    usage_telemetry=usage_telemetry,
                 )
                 # Fetch early-access + premium patterns (additive to local)
                 self._api_extra_patterns = self._api_client.fetch_extra_patterns()
@@ -254,6 +263,7 @@ class PromptGuard:
             "api": {
                 "enabled": False,    # Opt-in: no network fetch unless explicitly enabled
                 "reporting": False,   # Anonymous threat reporting (opt-in)
+                "usage_telemetry": False,
                 "url": None,         # Default: https://pg-secure-api.vercel.app
                 "key": None,         # Default: beta key (override with PG_API_KEY env var)
             },
@@ -300,6 +310,28 @@ class PromptGuard:
                 manifest = guard.api_client.get_manifest()
         """
         return self._api_client
+
+    def _refresh_api_patterns_if_due(self) -> None:
+        client = self._api_client
+        if client is None or not client.pattern_refresh_due() or not self._api_refresh_lock.acquire(blocking=False):
+            return
+
+        def refresh() -> None:
+            try:
+                patterns = client.fetch_extra_patterns()
+                if patterns != self._api_extra_patterns:
+                    self._api_extra_patterns = patterns
+                    self._api_pattern_generation += 1
+                    self._cache.clear()
+            except Exception:
+                self._logger.debug("Pattern refresh failed; retaining the previously loaded patterns")
+            finally:
+                self._api_refresh_lock.release()
+
+        try:
+            Thread(target=refresh, name="prompt-guard-pattern-refresh", daemon=True).start()
+        except RuntimeError:
+            self._api_refresh_lock.release()
 
     def _maybe_report_threat(self, result: 'DetectionResult') -> None:
         """Auto-report HIGH+ threats to collective intelligence (if opted in)."""
@@ -659,9 +691,11 @@ class PromptGuard:
                 scan_type="input",
             )
 
-        # v3.1.0: Check cache (90% token savings for repeated requests)
+        self._refresh_api_patterns_if_due()
+        # In-flight analyses write to the generation they started with.
+        cache_key = f"{self._api_pattern_generation}\n{message}" if self._api_client else message
         if self._cache_enabled:
-            cached = self._cache.get(message)
+            cached = self._cache.get(cache_key)
             if cached:
                 # Return cached result (reconstruct DetectionResult)
                 return DetectionResult(
@@ -1233,7 +1267,7 @@ class PromptGuard:
         # v3.1.0: Store in cache for future lookups
         if self._cache_enabled:
             self._cache.put(
-                message=message,
+                message=cache_key,
                 severity=max_severity.name,
                 action=action.name,
                 reasons=reasons,

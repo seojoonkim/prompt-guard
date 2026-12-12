@@ -32,7 +32,7 @@ v3.1.0: Token Optimization
 - Message hash cache (90% reduction for repeats)
 """
 
-__version__ = "3.7.1"
+__version__ = "3.8.0"
 
 from prompt_guard.models import Severity, Action, DetectionResult, SanitizeResult
 from prompt_guard.engine import PromptGuard

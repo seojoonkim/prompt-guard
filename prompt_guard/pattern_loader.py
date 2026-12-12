@@ -72,7 +72,8 @@ class TieredPatternLoader:
         """Initialize loader with patterns directory."""
         if patterns_dir is None:
             # Default to skills/prompt-guard/patterns/
-            patterns_dir = Path(__file__).parent.parent / "patterns"
+            packaged = Path(__file__).parent / "bundled_patterns"
+            patterns_dir = packaged if packaged.is_dir() else Path(__file__).parent.parent / "patterns"
         
         self.patterns_dir = patterns_dir
         self.tiers: Dict[LoadTier, PatternSet] = {

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/🚀_version-3.6.0-blue.svg?style=for-the-badge" alt="Version">
+  <img src="https://img.shields.io/badge/🚀_version-3.8.0-blue.svg?style=for-the-badge" alt="Version">
   <img src="https://img.shields.io/badge/📅_updated-2026--03--04-brightgreen.svg?style=for-the-badge" alt="Updated">
   <img src="https://img.shields.io/badge/license-MIT-green.svg?style=for-the-badge" alt="License">
   <img src="https://img.shields.io/badge/SHIELD.md-compliant-purple.svg?style=for-the-badge" alt="SHIELD.md">
@@ -416,37 +416,30 @@ The API provides:
 | **Early Access** | Newest patterns before open-source release | API users get 7-14 days early |
 | **Premium** | Advanced detection (DNS tunneling, steganography, polymorphic payloads) | API-exclusive |
 
-### Default: API enabled (zero setup)
+### Enable pattern updates
 
 ```python
 from prompt_guard import PromptGuard
 
-# API is on by default with built-in beta key — just works
-guard = PromptGuard()
-# Now detecting 840+ core + early-access + premium patterns
+guard = PromptGuard(config={"api": {"enabled": True}})
 ```
 
-### How it works
+You can also set `PG_API_ENABLED=true`. The client checks the pattern manifest about once an hour and downloads only changed early and premium bundles. It falls back to the most recent checksum-verified local copy during an API outage. New installs without a verified copy use the bundled patterns. Set `PG_API_CACHE_DIR` to change the cache location (default `~/.cache/prompt-guard/api` when no system cache variable is set).
 
-- On startup, Prompt Guard fetches **early-access + premium** patterns from the API
-- Patterns are validated, compiled, and merged into the scanner at runtime
-- If the API is unreachable, detection continues **fully offline** with bundled patterns
-- **No user data is ever sent** to the API (pattern fetch is pull-only)
+### Opt-in installation activity
 
-### Disable API (fully offline)
+Set `api.usage_telemetry: true` in the same configuration as `api.enabled: true`, or set `PG_API_ENABLED=true` and `PG_API_USAGE_TELEMETRY=true`. Activity reporting is off by default. Turn it off with `PG_API_USAGE_TELEMETRY=false` or `api.usage_telemetry: false` if there is no environment override.
 
-```python
-# Option 1: Via config
-guard = PromptGuard(config={"api": {"enabled": False}})
+At most one successful signal per UTC day is sent to the configured HTTPS API. The payload contains a randomly generated ID stored in the local API cache directory and scoped to that API URL. PG_API stores a one-way hash of the ID and the UTC date for up to 30 days. Ordinary web infrastructure can process request metadata. Activity reporting and threat reporting have separate controls.
 
-# Option 2: Via environment variable
-# PG_API_ENABLED=false
-```
+### Offline mode
+
+The Python client defaults to offline mode. Set `PG_API_ENABLED=false` to override an enabled configuration.
 
 ### Use your own API key
 
 ```python
-guard = PromptGuard(config={"api": {"key": "your_own_key"}})
+guard = PromptGuard(config={"api": {"enabled": True, "key": "your_own_key"}})
 # or: PG_API_KEY=your_own_key
 ```
 
@@ -590,6 +583,7 @@ prompt_guard:
     enabled: false
     key: null        # or set PG_API_KEY env var
     reporting: false  # anonymous threat reporting (opt-in)
+    usage_telemetry: false  # installation activity (opt-in)
   # Semantic detection (optional — off by default)
   semantic_detection:
     enabled: false

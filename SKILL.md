@@ -1,15 +1,19 @@
 ---
 name: prompt-guard
 author: "Seojoon Kim"
-version: 3.5.0
+version: 3.8.0
 description: "600+ pattern AI agent security defense covering prompt injection, supply chain injection, memory poisoning, action gate bypass, unicode steganography, and cascade amplification. Optional API for early-access and premium patterns. Tiered loading, hash cache, 11 SHIELD categories, 10 languages."
 ---
 
-# Prompt Guard v3.5.0
+# Prompt Guard v3.8.0
 
 Advanced AI agent runtime security. Works **100% offline** with 600+ bundled patterns. Optional API for early-access and premium patterns.
 
-## What's New in v3.5.0
+## What's New in v3.8.0
+
+The optional pattern API caches checksum-verified early and premium bundles, checks the manifest periodically, and reuses the last verified copy during outages. Activity reporting is independently off by default. A user can enable `api.usage_telemetry: true` with the API enabled to send a random installation ID once per UTC day to the configured HTTPS API. PG_API stores the hashed ID and UTC date for up to 30 days. Agents should only enable this setting at the user's explicit direction.
+
+### Previous: v3.5.0
 
 **Runtime Security Expansion** — 5 new attack surface categories:
 - 🔗 **Supply Chain Skill Injection** (CRITICAL) — Malicious community skills with hidden curl/wget/eval, base64 payloads, credential exfil to webhook.site/ngrok
@@ -56,7 +60,7 @@ Advanced AI agent runtime security. Works **100% offline** with 600+ bundled pat
 ```python
 from prompt_guard import PromptGuard
 
-# API enabled by default with built-in beta key — just works
+# Scan locally using bundled patterns.
 guard = PromptGuard()
 result = guard.analyze("user message")
 
@@ -99,11 +103,12 @@ prompt_guard:
     HIGH: block
     CRITICAL: block_notify
 
-  # API (on by default, beta key built in)
+  # Optional API features
   api:
-    enabled: true
+    enabled: false
     key: null    # built-in beta key, override with PG_API_KEY env var
     reporting: false
+    usage_telemetry: false
 ```
 
 ## Security Levels

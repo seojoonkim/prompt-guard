@@ -66,9 +66,10 @@ prompt_guard:
   # Override with your own key if you have one.
   # Disable with: enabled: false (or PG_API_ENABLED=false)
   api:
-    enabled: true           # API on by default (beta key built in)
+    enabled: true           # Enable API in this example (shared key built in)
     key: null               # Default: built-in beta key (override with PG_API_KEY env var)
-    reporting: false         # Opt-in: send anonymous threat data (hashes only)
+    reporting: false        # Opt-in threat reporting
+    usage_telemetry: false  # Opt-in daily installation activity
     url: null               # Default: https://pg-secure-api.vercel.app
   
   # Custom patterns (regex)
